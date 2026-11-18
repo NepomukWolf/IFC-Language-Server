@@ -1,8 +1,8 @@
 //! Shared lightweight STEP entity-instance argument scanner.
 //! Given a known `#id=` definition offset, this walks the positional argument list without a
 //! full parse. Shared by the text-index features (inlay hints, completions, related-entity
-//! navigation and call hierarchy), which only need argument boundaries, enclosing entity names,
-//! string values, and referenced ids within a bounded region.
+//! navigation, call hierarchy and the `ifc/*` instance requests), which only need argument
+//! boundaries, enclosing entity names, string values, and referenced ids within a bounded region.
 
 use crate::step::string_literal::decode_string;
 
@@ -195,6 +195,25 @@ pub(crate) fn scan_instance(
         },
         end,
     ))
+}
+
+/// Reads only the entity name, as written, at a known `#id=` definition offset.
+pub(crate) fn scan_definition_entity_name(
+    text: &str,
+    start: usize,
+    scan_end: usize,
+) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let (_, mut offset) = scan_instance_id(bytes, start, scan_end)?;
+    offset = skip_trivia(bytes, offset, scan_end);
+    if bytes.get(offset) != Some(&b'=') {
+        return None;
+    }
+
+    offset = skip_trivia(bytes, offset + 1, scan_end);
+    let entity_start = offset;
+    offset = scan_identifier(bytes, offset, scan_end)?;
+    text.get(entity_start..offset)
 }
 
 /// Collects every local instance id (`#N`) referenced within `[start, end)`, skipping strings
