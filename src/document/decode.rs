@@ -108,7 +108,10 @@ fn decode_parameter_values(
         };
         let source = &text[span];
         values.push(match param.kind {
-            Kind::String => ParameterValue::String { range },
+            Kind::String => ParameterValue::String {
+                range,
+                len: decoded_string_len(source),
+            },
             Kind::Binary => ParameterValue::Binary { range },
             Kind::Number => ParameterValue::Number {
                 text: source.to_string(),
@@ -138,6 +141,64 @@ fn decode_parameter_values(
         slot = param.next as usize;
     }
     values
+}
+
+/// Number of characters the Part 21 string literal `literal` (quotes included) decodes to, or
+/// `None` when it is unterminated or contains a malformed escape sequence.
+fn decoded_string_len(literal: &str) -> Option<u32> {
+    let mut rest = literal.strip_prefix('\'')?.strip_suffix('\'')?;
+    let mut len = 0u32;
+    while let Some(c) = rest.chars().next() {
+        let (chars, after) = match c {
+            '\'' => (1, rest.strip_prefix("''")?),
+            '\\' => decode_escape(rest)?,
+            _ => (1, &rest[c.len_utf8()..]),
+        };
+        len = len.saturating_add(chars);
+        rest = after;
+    }
+    Some(len)
+}
+
+/// Decodes the escape sequence at the start of `rest` (which begins with `\`), returning how many
+/// characters it stands for and the text after it.
+fn decode_escape(rest: &str) -> Option<(u32, &str)> {
+    if let Some(after) = rest.strip_prefix("\\\\") {
+        return Some((1, after));
+    }
+    if let Some(after) = rest.strip_prefix("\\S\\") {
+        let c = after.chars().next()?;
+        return Some((1, &after[c.len_utf8()..]));
+    }
+    if let Some(after) = rest.strip_prefix("\\X\\") {
+        return Some((1, split_hex(after, 2)?));
+    }
+    for (prefix, width) in [("\\X2\\", 4), ("\\X4\\", 8)] {
+        if let Some(mut after) = rest.strip_prefix(prefix) {
+            let mut chars = 0u32;
+            loop {
+                if let Some(end) = after.strip_prefix("\\X0\\") {
+                    return Some((chars, end));
+                }
+                after = split_hex(after, width)?;
+                chars += 1;
+            }
+        }
+    }
+    // Code page directive `\PA\`–`\PI\` selects a page and stands for no character.
+    match rest.as_bytes() {
+        [b'\\', b'P', b'A'..=b'I', b'\\', ..] => Some((0, &rest[4..])),
+        _ => None,
+    }
+}
+
+/// Splits `width` leading hexadecimal digits off `text`.
+fn split_hex(text: &str, width: usize) -> Option<&str> {
+    let digits = text.get(..width)?;
+    digits
+        .bytes()
+        .all(|byte| byte.is_ascii_hexdigit())
+        .then(|| &text[width..])
 }
 
 /// Converts monotonically increasing byte offsets to positions with UTF-16 columns, scanning
@@ -172,4 +233,44 @@ pub(crate) fn utf16_len(bytes: &[u8]) -> usize {
         .iter()
         .map(|&byte| usize::from(byte & 0xC0 != 0x80) + usize::from(byte >= 0xF0))
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decoded_string_len;
+
+    #[test]
+    fn string_length_counts_decoded_characters() {
+        for (literal, len) in [
+            ("''", 0),
+            ("'abc'", 3),
+            ("'it''s'", 4),
+            ("'a\\\\b'", 3),
+            ("'\\S\\a'", 1),
+            ("'\\X\\E4b'", 2),
+            ("'\\X2\\00E400F6\\X0\\x'", 3),
+            ("'\\X4\\0001F600\\X0\\'", 1),
+            ("'\\X2\\\\X0\\'", 0),
+            ("'\\PA\\x'", 1),
+            ("'é😀'", 2),
+        ] {
+            assert_eq!(decoded_string_len(literal), Some(len), "{literal}");
+        }
+    }
+
+    #[test]
+    fn malformed_strings_have_no_length() {
+        for literal in [
+            "'abc",
+            "'a'b'",
+            "'\\q'",
+            "'\\X\\G1'",
+            "'\\X2\\00E4'",
+            "'\\X2\\00E\\X0\\'",
+            "'\\S\\'",
+            "'\\PZ\\'",
+        ] {
+            assert_eq!(decoded_string_len(literal), None, "{literal}");
+        }
+    }
 }

@@ -226,6 +226,7 @@ mod tests {
                 attributes: Vec::new(),
                 url: String::new(),
                 all_supertypes: Default::default(),
+                is_abstract: false,
             },
         );
         collection.insert("IFC4", local);

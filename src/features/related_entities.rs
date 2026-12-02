@@ -259,6 +259,7 @@ mod tests {
             attributes: attribute_names.iter().map(|name| attribute(name)).collect(),
             url: String::new(),
             all_supertypes: Default::default(),
+            is_abstract: false,
         }
     }
 

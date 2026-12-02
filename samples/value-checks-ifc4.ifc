@@ -1,0 +1,27 @@
+ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [ReferenceView_V1.2]'),'2;1');
+FILE_NAME('value-checks-ifc4.ifc','2026-12-02T00:00:00',(''),(''),'ifc-language-server','','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCPROJECT('0pP9z9XlD7q8mV7mS3tNQ0',$,'Value checks demo',$,$,$,$,(#2),#3);
+#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);
+#3=IFCUNITASSIGNMENT((#5));
+#4=IFCAXIS2PLACEMENT3D(#6,$,$);
+#5=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#6=IFCCARTESIANPOINT((0.,0.,0.));
+/* Warning: SELECT values must name their type. */
+#20=IFCPROPERTYSINGLEVALUE('LoadBearing',$,.F.,$);
+/* Valid: the typed form. */
+#21=IFCPROPERTYSINGLEVALUE('LoadBearing',$,IFCBOOLEAN(.F.),$);
+/* Warning: REAL values need a decimal point. */
+#22=IFCCARTESIANPOINT((2,0.,0.));
+/* Warning: typed values are only allowed in SELECT attributes. */
+#23=IFCCARTESIANPOINT((IFCLENGTHMEASURE(1.),0.,0.));
+/* Error: IfcRoot is abstract. */
+#24=IFCROOT('0bdu7GZSFQoZ0LKilH7tB1',$,$,$);
+/* Error: GlobalId must be exactly 22 characters. */
+#25=IFCPROJECT('0pP9z9XlD7q8mV7mS3tN',$,'P',$,$,$,$,(#2),#3);
+ENDSEC;
+END-ISO-10303-21;

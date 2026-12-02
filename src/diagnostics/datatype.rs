@@ -10,7 +10,7 @@ use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity};
 use crate::document::{EntityInstanceInfo, EntityTypeIndex, ParameterValue};
 use crate::schema::{
     AggregateKind, AggregateTypeRef, BoundValue, EntityAttributeDoc, EntityDoc, NamedTypeKind,
-    PrimitiveType, SchemaDoc, SelectTypeDef, TypeDoc, TypeRef,
+    PrimitiveType, SchemaDoc, SelectTypeDef, TypeDoc, TypeRef, normalize_name,
 };
 
 #[tracing::instrument(skip_all)]
@@ -57,6 +57,18 @@ fn validate_instance(
     instance: &EntityInstanceInfo,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    if entity.is_abstract {
+        diagnostics.push(Diagnostic {
+            range: instance.entity_name_range,
+            severity: Some(DiagnosticSeverity::ERROR),
+            message: format!(
+                "{} is abstract and cannot be instantiated; use one of its subtypes",
+                entity.name
+            ),
+            ..Default::default()
+        });
+    }
+
     if instance.parameters.len() != entity.attributes.len() {
         diagnostics.push(Diagnostic {
             range: instance
@@ -77,7 +89,7 @@ fn validate_instance(
         if let Err(mismatch) = validate_value(entity_types, schema, value, attribute) {
             diagnostics.push(Diagnostic {
                 range: value.range(),
-                severity: Some(DiagnosticSeverity::ERROR),
+                severity: Some(mismatch.severity()),
                 message: format!("{}: {}", attribute.name, mismatch),
                 ..Default::default()
             });
@@ -115,8 +127,15 @@ enum Mismatch<'a> {
     TypedValueArity {
         type_name: &'a str,
     },
+    TypedValueOutsideSelect {
+        type_name: &'a str,
+    },
     NoSelectOption {
         select: &'a str,
+    },
+    UntypedSelectValue {
+        select: &'a str,
+        suggestion: &'a str,
     },
     EnumerationItem {
         items: &'a [String],
@@ -156,8 +175,17 @@ enum Mismatch<'a> {
     NotNumber {
         found: &'static str,
     },
+    RealWithoutDecimalPoint,
     NotString {
         found: &'static str,
+    },
+    StringTooLong {
+        width: usize,
+        found: u32,
+    },
+    StringWrongFixedLength {
+        width: usize,
+        found: u32,
     },
     NotLogical {
         found: &'static str,
@@ -185,9 +213,20 @@ impl fmt::Display for Mismatch<'_> {
                 "typed value `{}` should contain exactly one argument",
                 type_name
             ),
+            Mismatch::TypedValueOutsideSelect { type_name } => write!(
+                f,
+                "typed values are only allowed in SELECT attributes; drop the `{}(...)` wrapper",
+                type_name
+            ),
             Mismatch::NoSelectOption { select } => {
                 write!(f, "value does not match any option of `{}`", select)
             }
+            Mismatch::UntypedSelectValue { select, suggestion } => write!(
+                f,
+                "values of SELECT `{}` must name their type, e.g. `{}(...)`",
+                select,
+                normalize_name(suggestion)
+            ),
             Mismatch::EnumerationItem { items, found } => {
                 write!(f, "expected one of {:?} but found `.{}.`", items, found)
             }
@@ -228,7 +267,23 @@ impl fmt::Display for Mismatch<'_> {
             Mismatch::NotNumber { found } => {
                 write!(f, "expected numeric value but found {}", found)
             }
+            Mismatch::RealWithoutDecimalPoint => {
+                write!(
+                    f,
+                    "REAL values need a decimal point, e.g. `2.` instead of `2`"
+                )
+            }
             Mismatch::NotString { found } => write!(f, "expected string but found {}", found),
+            Mismatch::StringTooLong { width, found } => write!(
+                f,
+                "string is {} characters long but at most {} are allowed",
+                found, width
+            ),
+            Mismatch::StringWrongFixedLength { width, found } => write!(
+                f,
+                "string must be exactly {} characters long but is {}",
+                width, found
+            ),
             Mismatch::NotLogical { found } => write!(
                 f,
                 "expected logical/boolean enumeration but found {}",
@@ -238,6 +293,22 @@ impl fmt::Display for Mismatch<'_> {
                 write!(f, "expected binary literal but found {}", found)
             }
         }
+    }
+}
+
+impl Mismatch<'_> {
+    /// Encoding slips that exporters commonly make are warnings; everything else is an error.
+    fn severity(&self) -> DiagnosticSeverity {
+        match self {
+            Mismatch::TypedValueOutsideSelect { .. }
+            | Mismatch::UntypedSelectValue { .. }
+            | Mismatch::RealWithoutDecimalPoint => DiagnosticSeverity::WARNING,
+            _ => DiagnosticSeverity::ERROR,
+        }
+    }
+
+    fn is_error(&self) -> bool {
+        self.severity() == DiagnosticSeverity::ERROR
     }
 }
 
@@ -292,15 +363,36 @@ fn validate_named_type<'a>(
     let Some(type_def) = schema.type_decl(type_name) else {
         return Ok(());
     };
+    if let TypeDoc::Select(select) = type_def {
+        return validate_select(entity_types, schema, value, select);
+    }
+    // Outside a SELECT, Part 21 writes defined-type values without their type name. A typed
+    // value is still checked against the type so that a wrong payload reports the real error.
+    let payload = unwrap_inline_typed_value(value, type_name)?;
+    validate_defined_payload(entity_types, schema, payload, type_def)?;
+    match value {
+        ParameterValue::Typed {
+            type_name: inline_name,
+            ..
+        } => Err(Mismatch::TypedValueOutsideSelect {
+            type_name: inline_name,
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// Checks an untyped value against the underlying definition of an alias or enumeration type.
+fn validate_defined_payload<'a>(
+    entity_types: &'a EntityTypeIndex,
+    schema: &'a SchemaDoc,
+    value: &'a ParameterValue,
+    type_def: &'a TypeDoc,
+) -> Validation<'a> {
     match type_def {
         TypeDoc::Alias(alias) => {
-            let value = unwrap_inline_typed_value(value, type_name)?;
             validate_non_null_value(entity_types, schema, value, &alias.target)
         }
-        TypeDoc::Enumeration(enum_def) => {
-            let value = unwrap_inline_typed_value(value, type_name)?;
-            validate_enum_value(value, &enum_def.items)
-        }
+        TypeDoc::Enumeration(enum_def) => validate_enum_value(value, &enum_def.items),
         TypeDoc::Select(select) => validate_select(entity_types, schema, value, select),
     }
 }
@@ -340,41 +432,95 @@ fn validate_select<'a>(
     value: &'a ParameterValue,
     select: &'a SelectTypeDef,
 ) -> Validation<'a> {
-    if select
-        .options
-        .iter()
-        .any(|option| select_option_accepts(entity_types, schema, value, option))
-    {
-        Ok(())
-    } else {
-        Err(Mismatch::NoSelectOption {
-            select: &select.name,
-        })
+    let mut options = Vec::new();
+    collect_select_options(schema, select, &mut options, 0);
+    let no_option = Err(Mismatch::NoSelectOption {
+        select: &select.name,
+    });
+
+    if options.contains(&SelectOption::Unchecked) {
+        return Ok(());
+    }
+
+    match value {
+        // A typed value matches only the defined type it names; its payload is then checked
+        // against that type.
+        ParameterValue::Typed { type_name, .. } => {
+            let Some((name, type_def)) = options.iter().find_map(|option| match option {
+                SelectOption::Defined(name, type_def) if *name == type_name.as_str() => {
+                    Some((*name, *type_def))
+                }
+                _ => None,
+            }) else {
+                return no_option;
+            };
+            let payload = unwrap_inline_typed_value(value, name)?;
+            validate_defined_payload(entity_types, schema, payload, type_def)
+        }
+        ParameterValue::Reference { .. } => {
+            let accepted = options.iter().any(|option| match option {
+                SelectOption::Entity(name) => {
+                    validate_entity_reference(entity_types, schema, value, name).is_ok()
+                }
+                SelectOption::Defined(..) | SelectOption::Unchecked => false,
+            });
+            if accepted { Ok(()) } else { no_option }
+        }
+        // Part 21 requires a type name on defined-type values inside a SELECT. Name the first
+        // option whose definition the bare value would satisfy, so the fix is clear.
+        _ => options
+            .iter()
+            .find_map(|option| match option {
+                SelectOption::Defined(name, type_def)
+                    if validate_defined_payload(entity_types, schema, value, type_def).is_ok() =>
+                {
+                    Some(Err(Mismatch::UntypedSelectValue {
+                        select: &select.name,
+                        suggestion: name,
+                    }))
+                }
+                _ => None,
+            })
+            .unwrap_or(no_option),
     }
 }
 
-/// An inline typed value can only match the defined type it names, so differently named aliases
-/// and enumerations are rejected without validating the payload; nested selects are searched.
-fn select_option_accepts<'a>(
-    entity_types: &'a EntityTypeIndex,
-    schema: &'a SchemaDoc,
-    value: &'a ParameterValue,
-    option: &'a TypeRef,
-) -> bool {
-    if let (ParameterValue::Typed { type_name, .. }, TypeRef::Named(named)) = (value, option)
-        && named.kind != NamedTypeKind::Entity
-        && named.name != *type_name
-    {
-        return match schema.type_decl(&named.name) {
-            Some(TypeDoc::Select(select)) => {
-                validate_select(entity_types, schema, value, select).is_ok()
-            }
-            Some(TypeDoc::Alias(_) | TypeDoc::Enumeration(_)) => false,
-            None => true,
-        };
-    }
+#[derive(PartialEq)]
+enum SelectOption<'a> {
+    Entity(&'a str),
+    /// An alias or enumeration type, keyed by its normalized name.
+    Defined(&'a str, &'a TypeDoc),
+    /// An option the schema doesn't resolve; the SELECT then accepts any value.
+    Unchecked,
+}
 
-    validate_non_null_value(entity_types, schema, value, option).is_ok()
+/// Flattens nested SELECTs into their entity and defined-type options.
+fn collect_select_options<'a>(
+    schema: &'a SchemaDoc,
+    select: &'a SelectTypeDef,
+    out: &mut Vec<SelectOption<'a>>,
+    depth: usize,
+) {
+    const MAX_SELECT_DEPTH: usize = 32;
+    if depth > MAX_SELECT_DEPTH {
+        out.push(SelectOption::Unchecked);
+        return;
+    }
+    for option in &select.options {
+        let TypeRef::Named(named) = option else {
+            out.push(SelectOption::Unchecked);
+            continue;
+        };
+        if named.kind == NamedTypeKind::Entity {
+            out.push(SelectOption::Entity(&named.name));
+            continue;
+        }
+        match schema.type_decl(&named.name) {
+            Some(TypeDoc::Select(nested)) => collect_select_options(schema, nested, out, depth + 1),
+            Some(type_def) => out.push(SelectOption::Defined(&named.name, type_def)),
+            None => out.push(SelectOption::Unchecked),
+        }
+    }
 }
 
 fn validate_enum_value<'a>(value: &'a ParameterValue, items: &'a [String]) -> Validation<'a> {
@@ -427,11 +573,20 @@ fn validate_aggregate<'a>(
         }
     }
 
+    // Report the first error, or failing that the first warning, so a warning on an early item
+    // can't hide an error on a later one.
+    let mut warning = None;
     for item in items {
-        validate_non_null_value(entity_types, schema, item, &aggregate.item)?;
+        if let Err(mismatch) = validate_non_null_value(entity_types, schema, item, &aggregate.item)
+        {
+            if mismatch.is_error() {
+                return Err(mismatch);
+            }
+            warning.get_or_insert(mismatch);
+        }
     }
 
-    Ok(())
+    warning.map_or(Ok(()), Err)
 }
 
 fn validate_entity_reference<'a>(
@@ -470,12 +625,17 @@ fn validate_primitive<'a>(value: &'a ParameterValue, primitive: &PrimitiveType) 
             ParameterValue::Number { .. } => Err(Mismatch::NotIntegerNumber),
             _ => Err(Mismatch::NotInteger { found }),
         },
-        PrimitiveType::Real | PrimitiveType::Number => match value {
+        PrimitiveType::Real => match value {
+            ParameterValue::Number { text, .. } if text.contains('.') => Ok(()),
+            ParameterValue::Number { .. } => Err(Mismatch::RealWithoutDecimalPoint),
+            _ => Err(Mismatch::NotNumber { found }),
+        },
+        PrimitiveType::Number => match value {
             ParameterValue::Number { .. } => Ok(()),
             _ => Err(Mismatch::NotNumber { found }),
         },
-        PrimitiveType::String { .. } => match value {
-            ParameterValue::String { .. } => Ok(()),
+        PrimitiveType::String { width, fixed } => match value {
+            ParameterValue::String { len, .. } => validate_string_width(*len, *width, *fixed),
             _ => Err(Mismatch::NotString { found }),
         },
         PrimitiveType::Logical | PrimitiveType::Boolean => match value {
@@ -493,6 +653,25 @@ fn validate_primitive<'a>(value: &'a ParameterValue, primitive: &PrimitiveType) 
             ParameterValue::Binary { .. } => Ok(()),
             _ => Err(Mismatch::NotBinary { found }),
         },
+    }
+}
+
+/// Strings whose length is unknown (malformed escapes) are not width-checked.
+fn validate_string_width<'a>(
+    len: Option<u32>,
+    width: Option<usize>,
+    fixed: bool,
+) -> Validation<'a> {
+    let (Some(found), Some(width)) = (len, width) else {
+        return Ok(());
+    };
+    let len = found as usize;
+    if fixed && len != width {
+        Err(Mismatch::StringWrongFixedLength { width, found })
+    } else if len > width {
+        Err(Mismatch::StringTooLong { width, found })
+    } else {
+        Ok(())
     }
 }
 
@@ -924,7 +1103,7 @@ mod tests {
         assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
         assert_eq!(
             diagnostics[0].message,
-            "NominalValue: value does not match any option of `IfcValue`"
+            "NominalValue: expected string but found binary"
         );
         assert_eq!(
             diagnostics[0].range,
@@ -955,14 +1134,14 @@ mod tests {
 #2=IFCPROPERTY(IFCLABEL('x'),$,$,$);
 #3=IFCPROPERTY(IFCLENGTHMEASURE(2.5),$,$,$);
 #4=IFCPROPERTY(IFCCOUNTMEASURE(3),$,$,$);
-#5=IFCPROPERTY('untyped',$,$,$);
-#6=IFCPROPERTY(1.5,$,$,$);
+#5=IFCPROPERTY(IFCLABEL('typed'),$,$,$);
+#6=IFCPROPERTY(IFCLENGTHMEASURE(1.5),$,$,$);
 #7=IFCPROPERTY(IFCIDENTIFIER('a'),$,$,$);
 #8=IFCPROPERTY(IFCBOOLEAN(.T.),$,$,$);
-#9=IFCPROPERTY(.T.,#1,$,$);
-#10=IFCPROPERTY($,.MOVABLE.,$,$);
+#9=IFCPROPERTY(IFCBOOLEAN(.T.),#1,$,$);
+#10=IFCPROPERTY($,IFCWALLTYPEENUM(.MOVABLE.),$,$);
 #11=IFCPROPERTY($,IFCWALLTYPEENUM(.USERDEFINED.),$,$);
-#12=IFCPROPERTY($,$,(IFCLABEL('a'),IFCCOUNTMEASURE(1),'b'),$);
+#12=IFCPROPERTY($,$,(IFCLABEL('a'),IFCCOUNTMEASURE(1),IFCLABEL('b')),$);
 #13=IFCPROPERTY($,$,$,IFCWALLTYPEENUM(.MOVABLE.));
 #14=IFCPROPERTY($,$,$,#1);",
         );
@@ -994,11 +1173,11 @@ mod tests {
         assert_eq!(
             diagnostics,
             [
-                "1:15-1:35 Some(Error) None NominalValue: value does not match any option of `IfcValue`",
+                "1:15-1:35 Some(Error) None NominalValue: expected integer number",
                 "2:15-2:41 Some(Error) None NominalValue: value does not match any option of `IfcValue`",
                 "3:15-3:17 Some(Error) None NominalValue: value does not match any option of `IfcValue`",
-                "4:15-4:32 Some(Error) None NominalValue: value does not match any option of `IfcValue`",
-                "5:15-5:28 Some(Error) None NominalValue: value does not match any option of `IfcValue`",
+                "4:15-4:32 Some(Error) None NominalValue: typed value `IFCLABEL` should contain exactly one argument",
+                "5:15-5:28 Some(Error) None NominalValue: expected string but found number",
                 "6:15-6:24 Some(Error) None NominalValue: value does not match any option of `IfcValue`",
                 "7:15-7:20 Some(Error) None NominalValue: value does not match any option of `IfcValue`",
                 "8:17-8:20 Some(Error) None Wall: value does not match any option of `IfcWallSelect`",
@@ -1047,9 +1226,210 @@ mod tests {
                 "3:13-3:14 Some(Error) None Ratio: `*` is not supported for this attribute",
                 "3:15-3:32 Some(Error) None Name: typed value `IFCLABEL` should contain exactly one argument",
                 "3:37-3:40 Some(Error) None Data: expected binary literal but found string",
+                "3:41-3:67 Some(Warning) None Kind: typed values are only allowed in SELECT attributes; drop the `IFCWALLTYPEENUM(...)` wrapper",
                 "3:71-3:73 Some(Error) None Pair: expected at least 1 items but found 0",
                 "4:10-4:17 Some(Error) None IfcMisc expects 8 attributes but found 2",
                 "5:3-5:11 Some(Error) None Unknown IFC entity `IFCWALLX` in selected schema `IFC4`",
+            ]
+        );
+    }
+
+    /// Test that bare values in SELECT slots are warnings that name a fitting type.
+    #[test]
+    fn untyped_select_values_are_warnings_naming_a_type() {
+        let diagnostics = rendered_diagnostics(
+            "#1=IFCWALL();
+#2=IFCPROPERTY(.F.,$,$,$);
+#3=IFCPROPERTY('no',$,$,$);
+#4=IFCPROPERTY(42,$,$,$);
+#5=IFCPROPERTY(1.5,.MOVABLE.,$,$);
+#6=IFCPROPERTY($,$,(IFCLABEL('a'),'b',.X.),$);",
+        );
+
+        assert_eq!(
+            diagnostics,
+            [
+                "1:15-1:18 Some(Warning) None NominalValue: values of SELECT `IfcValue` must name their type, e.g. `IFCBOOLEAN(...)`",
+                "2:15-2:19 Some(Warning) None NominalValue: values of SELECT `IfcValue` must name their type, e.g. `IFCLABEL(...)`",
+                "3:15-3:17 Some(Warning) None NominalValue: values of SELECT `IfcValue` must name their type, e.g. `IFCCOUNTMEASURE(...)`",
+                "4:15-4:18 Some(Warning) None NominalValue: values of SELECT `IfcValue` must name their type, e.g. `IFCLENGTHMEASURE(...)`",
+                "4:19-4:28 Some(Warning) None Wall: values of SELECT `IfcWallSelect` must name their type, e.g. `IFCWALLTYPEENUM(...)`",
+                "5:19-5:42 Some(Error) None ListValues: value does not match any option of `IfcValue`",
+            ]
+        );
+    }
+
+    /// Test that typed values are accepted only inside SELECTs and still have their payload checked.
+    #[test]
+    fn typed_values_outside_selects_are_warnings() {
+        let diagnostics = rendered_diagnostics(
+            "#1=IFCWALL();
+#2=IFCMISC(1,2.,'n',.T.,\"0\",.MOVABLE.,#1,('a'));
+#3=IFCMISC(1,2.,IFCLABEL('n'),.T.,\"0\",.MOVABLE.,#1,(IFCLABEL('a')));
+#4=IFCMISC(1,2.,IFCLABEL(1.),.T.,\"0\",IFCWALLTYPEENUM(.NOPE.),#1,('a'));",
+        );
+
+        assert_eq!(
+            diagnostics,
+            [
+                "2:16-2:29 Some(Warning) None Name: typed values are only allowed in SELECT attributes; drop the `IFCLABEL(...)` wrapper",
+                "2:51-2:66 Some(Warning) None Pair: typed values are only allowed in SELECT attributes; drop the `IFCLABEL(...)` wrapper",
+                "3:16-3:28 Some(Error) None Name: expected string but found number",
+                "3:37-3:60 Some(Error) None Kind: expected one of [\"MOVABLE\", \"USERDEFINED\"] but found `.NOPE.`",
+            ]
+        );
+    }
+
+    fn real_schema() -> SchemaDoc {
+        schema_from(
+            r#"
+            SCHEMA IFC4;
+              TYPE IfcLengthMeasure = REAL;
+              END_TYPE;
+              TYPE IfcValue = SELECT (IfcLengthMeasure);
+              END_TYPE;
+              ENTITY IfcPoint;
+                Coordinates : LIST [1:3] OF IfcLengthMeasure;
+                Ratio : REAL;
+                Amount : NUMBER;
+                Choice : OPTIONAL IfcValue;
+              END_ENTITY;
+            END_SCHEMA;
+            "#,
+        )
+    }
+
+    fn messages(text: &str, schema: &SchemaDoc) -> Vec<String> {
+        collect(&parse_document(text), schema, None)
+            .into_iter()
+            .map(|d| format!("{:?} {}", d.severity.unwrap(), d.message))
+            .collect()
+    }
+
+    /// Test that REAL values need a decimal point while NUMBER accepts integers.
+    #[test]
+    fn real_values_need_a_decimal_point() {
+        let schema = real_schema();
+        assert_eq!(
+            messages(
+                "#1=IFCPOINT((2.,0.,-1.5E3),0.5,7,IFCLENGTHMEASURE(1.));",
+                &schema
+            ),
+            Vec::<String>::new()
+        );
+        let warning =
+            "Warning Coordinates: REAL values need a decimal point, e.g. `2.` instead of `2`";
+        assert_eq!(
+            messages("#1=IFCPOINT((2,0.,0.),1.,1.,$);", &schema),
+            [warning]
+        );
+        assert_eq!(
+            messages("#1=IFCPOINT((0.,1E5),1,1,IFCLENGTHMEASURE(3));", &schema),
+            [
+                warning,
+                "Warning Ratio: REAL values need a decimal point, e.g. `2.` instead of `2`",
+                "Warning Choice: REAL values need a decimal point, e.g. `2.` instead of `2`",
+            ]
+        );
+    }
+
+    /// Test that an error on a later aggregate item isn't hidden by a warning on an earlier one.
+    #[test]
+    fn aggregate_errors_take_precedence_over_warnings() {
+        assert_eq!(
+            messages("#1=IFCPOINT((2,'x'),1.,1.,$);", &real_schema()),
+            ["Error Coordinates: expected numeric value but found string"]
+        );
+    }
+
+    /// Test that ABSTRACT entities are reported and their subtypes are not.
+    #[test]
+    fn abstract_entities_cannot_be_instantiated() {
+        let schema = schema_from(
+            r#"
+            SCHEMA IFC4;
+              ENTITY IfcRoot ABSTRACT SUPERTYPE OF (ONEOF (IfcObject));
+              END_ENTITY;
+              ENTITY IfcObject ABSTRACT SUPERTYPE OF (IfcWall) SUBTYPE OF (IfcRoot);
+              END_ENTITY;
+              ENTITY IfcWall SUPERTYPE OF (ONEOF (IfcWallStandardCase)) SUBTYPE OF (IfcObject);
+              END_ENTITY;
+              ENTITY IfcWallStandardCase SUBTYPE OF (IfcWall);
+              END_ENTITY;
+            END_SCHEMA;
+            "#,
+        );
+        assert!(schema.entity("IfcRoot").unwrap().is_abstract);
+        assert!(schema.entity("IfcObject").unwrap().is_abstract);
+        assert!(!schema.entity("IfcWall").unwrap().is_abstract);
+
+        let doc = parse_document(
+            "#1=IFCROOT();\n#2=IFCOBJECT();\n#3=IFCWALL();\n#4=IFCWALLSTANDARDCASE();",
+        );
+        let diagnostics = collect(&doc, &schema, None);
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|d| (d.range, d.severity, d.message.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    Range::new(Position::new(0, 3), Position::new(0, 10)),
+                    Some(DiagnosticSeverity::ERROR),
+                    "IfcRoot is abstract and cannot be instantiated; use one of its subtypes",
+                ),
+                (
+                    Range::new(Position::new(1, 3), Position::new(1, 12)),
+                    Some(DiagnosticSeverity::ERROR),
+                    "IfcObject is abstract and cannot be instantiated; use one of its subtypes",
+                ),
+            ]
+        );
+    }
+
+    /// Test that bundled schemas mark IfcRoot abstract, matching the issue's example.
+    #[test]
+    fn bundled_ifc4_marks_ifcroot_abstract() {
+        let schemas = crate::schema::SchemaDocCollection::new();
+        let schema = schemas.get("IFC4").expect("IFC4 is bundled");
+        assert!(schema.entity("IfcRoot").unwrap().is_abstract);
+        assert!(!schema.entity("IfcWall").unwrap().is_abstract);
+    }
+
+    /// Test STRING(n) and STRING(n) FIXED widths, counted after decoding escapes.
+    #[test]
+    fn string_widths_are_checked_after_decoding() {
+        let schema = schema_from(
+            r#"
+            SCHEMA IFC4;
+              TYPE IfcGloballyUniqueId = STRING(22) FIXED;
+              END_TYPE;
+              TYPE IfcShort = STRING(3);
+              END_TYPE;
+              ENTITY IfcItem;
+                GlobalId : IfcGloballyUniqueId;
+                Short : IfcShort;
+                Free : STRING;
+              END_ENTITY;
+            END_SCHEMA;
+            "#,
+        );
+        let valid = "#1=IFCITEM('0bdu7GZSFQoZ0LKilH7tB1','a''b','any length at all');\n\
+                     #2=IFCITEM('0bdu7GZSFQoZ0LKilH7tB1','\\X2\\00E400F6\\X0\\x','');\n\
+                     #3=IFCITEM('0bdu7GZSFQoZ0LKilH7tB1','\\q malformed, not checked','');";
+        assert_eq!(messages(valid, &schema), Vec::<String>::new());
+
+        assert_eq!(
+            messages(
+                "#1=IFCITEM('0bdu7GZSFQoZ0LKilH7t','abcd','');\n\
+                 #2=IFCITEM('0bdu7GZSFQoZ0LKilH7tB1xx','\\X\\E4bcd','');",
+                &schema
+            ),
+            [
+                "Error GlobalId: string must be exactly 22 characters long but is 20",
+                "Error Short: string is 4 characters long but at most 3 are allowed",
+                "Error GlobalId: string must be exactly 22 characters long but is 24",
+                "Error Short: string is 4 characters long but at most 3 are allowed",
             ]
         );
     }

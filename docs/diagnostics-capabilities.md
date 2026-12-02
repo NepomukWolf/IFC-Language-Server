@@ -64,6 +64,16 @@ Lists and typed values nested more than 256 levels deep are reported as "Values 
 256 levels deep are not supported" at the list that exceeds the limit. The statement's parameters
 are not read, so the other diagnostics skip it.
 
+## 9. Value Encoding
+
+- SELECT values must name their type (`IFCBOOLEAN(.F.)`, not `.F.`); typed values outside a SELECT are flagged. Warning.
+- REAL values need a decimal point (`2.`, not `2`); NUMBER accepts both. Warning.
+- `STRING(n)` and `STRING(n) FIXED` widths, counted after decoding Part 21 escapes. Error.
+
+## 10. Abstract Entities
+
+Instances of `ABSTRACT` entities such as `IFCROOT(...)` are reported on the entity name. Error.
+
 ## Current Limitations
 
 The current diagnostics provider does not yet implement:

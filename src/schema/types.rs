@@ -48,6 +48,8 @@ pub struct EntityDoc {
     pub attributes: Vec<EntityAttributeDoc>,
     pub url: String,
     pub all_supertypes: FxHashSet<String>,
+    /// Declared `ABSTRACT` (or `ABSTRACT SUPERTYPE`) itself; not inherited by subtypes.
+    pub is_abstract: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,6 +165,7 @@ pub(crate) struct EntityDef {
     pub attributes: Vec<AttributeDef>,
     pub derived_attributes: Vec<DerivedAttributeDef>,
     pub supertypes: Vec<String>,
+    pub is_abstract: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

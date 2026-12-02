@@ -6,8 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use espr::ast::{
-    AttributeDecl, Bound, BuiltInConstant, Entity, EntityAttribute, Expression, Extensibility,
-    Literal, SimpleType, SyntaxTree, Type, TypeDecl,
+    AttributeDecl, Bound, BuiltInConstant, Constraint, Entity, EntityAttribute, Expression,
+    Extensibility, Literal, SimpleType, SyntaxTree, Type, TypeDecl,
 };
 
 use crate::schema::LoadExpressError;
@@ -117,6 +117,10 @@ fn normalize_entity(
                     .collect()
             })
             .unwrap_or_default(),
+        is_abstract: matches!(
+            entity.constraint,
+            Some(Constraint::AbstractEntity | Constraint::AbstractSuperType(_))
+        ),
     }
 }
 

@@ -26,6 +26,7 @@ pub(crate) fn resolve_schema(version: Option<IfcVersion>, raw: RawSchema) -> Sch
                 name: declared.name.clone(),
                 attributes,
                 all_supertypes,
+                is_abstract: declared.is_abstract,
                 url: version
                     .map(|version| version.documentation_url(&declared.name))
                     .unwrap_or_default(),

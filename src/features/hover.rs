@@ -1128,6 +1128,7 @@ mod tests {
             ],
             url: "https://example.invalid/IfcWall.htm".to_string(),
             all_supertypes: Default::default(),
+            is_abstract: false,
         };
 
         let markdown = render_entity_hover(&entity);
@@ -1159,6 +1160,7 @@ mod tests {
             }],
             url: "https://example.invalid/IfcRoot.htm".to_string(),
             all_supertypes: Default::default(),
+            is_abstract: false,
         };
 
         let markdown = render_entity_hover(&entity);

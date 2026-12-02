@@ -106,6 +106,7 @@ mod tests {
             ],
             url: String::new(),
             all_supertypes: Default::default(),
+            is_abstract: false,
         };
         SchemaDocCollection::from_docs([(
             "IFC4".to_string(),
