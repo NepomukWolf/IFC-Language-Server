@@ -937,6 +937,7 @@ mod tests {
             attributes,
             url: String::new(),
             all_supertypes: supers.iter().map(|name| normalize_name(name)).collect(),
+            is_abstract: false,
         }
     }
 

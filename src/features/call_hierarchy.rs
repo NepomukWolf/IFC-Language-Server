@@ -360,6 +360,7 @@ mod tests {
             attributes: attributes.iter().map(|name| attribute(name)).collect(),
             url: String::new(),
             all_supertypes: Default::default(),
+            is_abstract: false,
         };
         let rooted = ["GlobalId", "OwnerHistory", "Name", "Description"];
         SchemaDoc {

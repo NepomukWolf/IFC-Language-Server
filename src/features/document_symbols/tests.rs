@@ -22,6 +22,7 @@ fn entity(name: &str, supers: &[&str], attrs: &[&str]) -> EntityDoc {
             .collect(),
         url: String::new(),
         all_supertypes: supers.iter().map(|s| (*s).into()).collect(),
+        is_abstract: false,
     }
 }
 fn schema() -> SchemaDoc {

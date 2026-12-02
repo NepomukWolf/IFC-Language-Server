@@ -653,7 +653,7 @@ fn instance_symbol_detail(
         .filter(|s| s.is_entity_compatible(&item.entity_name, "IFCROOT"))
         .and_then(|_| item.parameters.get(2))
         .and_then(|v| {
-            if let ParameterValue::String { range } = v {
+            if let ParameterValue::String { range, .. } = v {
                 text_for_range(lines, *range).map(|s| s.trim_matches('\'').replace("''", "'"))
             } else {
                 None

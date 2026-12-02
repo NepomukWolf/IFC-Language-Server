@@ -74,6 +74,8 @@ pub enum ParameterValue {
     },
     String {
         range: Range,
+        /// Character count after decoding Part 21 escapes; `None` when an escape is malformed.
+        len: Option<u32>,
     },
     Binary {
         range: Range,
@@ -110,7 +112,7 @@ impl ParameterValue {
         match self {
             ParameterValue::Reference { range, .. }
             | ParameterValue::Enumeration { range, .. }
-            | ParameterValue::String { range }
+            | ParameterValue::String { range, .. }
             | ParameterValue::Binary { range }
             | ParameterValue::Number { range, .. }
             | ParameterValue::Null { range }
