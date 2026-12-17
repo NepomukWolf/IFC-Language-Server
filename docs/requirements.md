@@ -187,6 +187,11 @@ The LS should provide schema-aware diagnostics for things like:
 
 Appropriate user-facing information (underlining, hover text) is part of the diagnostics.
 
+Every diagnostic carries `source` `"ifc"`, a stable `code`, a `codeDescription` link to the code's
+documentation and structured `data` (e.g. instance id, entity and attribute), so clients can group
+and filter diagnostics without parsing messages. A code is never renamed or reused once shipped.
+The codes are listed in [diagnostic-codes.md](diagnostic-codes.md).
+
 ### Custom EXPRESS Schemas
 
 Next to the built-in support for the three major versions of IFC, the user should be able to add support for more schema versions via EXPRESS definition files. This functionality is exposed via the `initializationOptions`. Both forcing a specific schema (`overwriteExpSchemaWithLocal`) and adding to the existing list of schemas (`addLocalSchemaToSelection`) are supported. Examples Configuration:
