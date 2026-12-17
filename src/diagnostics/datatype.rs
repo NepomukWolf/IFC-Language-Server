@@ -5,7 +5,10 @@
 
 use std::fmt;
 
+use serde_json::{Map, Value, json};
 use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity};
+
+use crate::diagnostics::code::{self, Code};
 
 use crate::document::{EntityInstanceInfo, EntityTypeIndex, ParameterValue};
 use crate::schema::{
@@ -58,43 +61,69 @@ fn validate_instance(
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     if entity.is_abstract {
-        diagnostics.push(Diagnostic {
-            range: instance.entity_name_range,
-            severity: Some(DiagnosticSeverity::ERROR),
-            message: format!(
+        diagnostics.push(code::diagnostic(
+            instance.entity_name_range,
+            DiagnosticSeverity::ERROR,
+            Code::SchemaAbstractEntity,
+            format!(
                 "{} is abstract and cannot be instantiated; use one of its subtypes",
                 entity.name
             ),
-            ..Default::default()
-        });
+            core_data(instance, &entity.name),
+        ));
     }
 
     if instance.parameters.len() != entity.attributes.len() {
-        diagnostics.push(Diagnostic {
-            range: instance
+        let mut data = core_data(instance, &entity.name);
+        data.insert("expected".into(), json!(entity.attributes.len()));
+        data.insert("found".into(), json!(instance.parameters.len()));
+        diagnostics.push(code::diagnostic(
+            instance
                 .parameter_list_range
                 .unwrap_or(instance.entity_range),
-            severity: Some(DiagnosticSeverity::ERROR),
-            message: format!(
+            DiagnosticSeverity::ERROR,
+            Code::SchemaAttributeCount,
+            format!(
                 "{} expects {} attributes but found {}",
                 entity.name,
                 entity.attributes.len(),
                 instance.parameters.len()
             ),
-            ..Default::default()
-        });
+            data,
+        ));
     }
 
-    for (value, attribute) in instance.parameters.iter().zip(&entity.attributes) {
+    for (index, (value, attribute)) in instance
+        .parameters
+        .iter()
+        .zip(&entity.attributes)
+        .enumerate()
+    {
         if let Err(mismatch) = validate_value(entity_types, schema, value, attribute) {
-            diagnostics.push(Diagnostic {
-                range: value.range(),
-                severity: Some(mismatch.severity()),
-                message: format!("{}: {}", attribute.name, mismatch),
-                ..Default::default()
-            });
+            let mut data = core_data(instance, &entity.name);
+            data.insert("attribute".into(), json!(attribute.name));
+            data.insert("attributeIndex".into(), json!(index));
+            mismatch.add_data(&mut data);
+            diagnostics.push(code::diagnostic(
+                value.range(),
+                mismatch.severity(),
+                mismatch.code(),
+                format!("{}: {}", attribute.name, mismatch),
+                data,
+            ));
         }
     }
+}
+
+/// Fields every `schema/*` diagnostic carries, so clients can group by entity and select the
+/// instance without parsing the message.
+fn core_data(instance: &EntityInstanceInfo, entity: &str) -> Map<String, Value> {
+    let mut data = Map::new();
+    if let Some(id) = instance.id {
+        data.insert("instance".into(), json!(id));
+    }
+    data.insert("entity".into(), json!(entity));
+    data
 }
 
 fn unknown_entity_diagnostic(
@@ -105,15 +134,20 @@ fn unknown_entity_diagnostic(
         .map(|name| format!(" in selected schema `{}`", name))
         .unwrap_or_else(|| " in the selected schema".to_string());
 
-    Diagnostic {
-        range: instance.entity_name_range,
-        severity: Some(DiagnosticSeverity::ERROR),
-        message: format!(
+    let mut data = core_data(instance, &instance.entity_name);
+    if let Some(name) = schema_name {
+        data.insert("schema".into(), json!(name));
+    }
+    code::diagnostic(
+        instance.entity_name_range,
+        DiagnosticSeverity::ERROR,
+        Code::SchemaUnknownEntity,
+        format!(
             "Unknown IFC entity `{}`{}",
             instance.entity_name, schema_context
         ),
-        ..Default::default()
-    }
+        data,
+    )
 }
 
 enum Mismatch<'a> {
@@ -297,6 +331,53 @@ impl fmt::Display for Mismatch<'_> {
 }
 
 impl Mismatch<'_> {
+    fn code(&self) -> Code {
+        match self {
+            Mismatch::RequiredNull => Code::SchemaRequiredNull,
+            Mismatch::OmittedUnsupported => Code::SchemaOmittedUnsupported,
+            Mismatch::DerivedNotOmitted => Code::SchemaDerivedNotOmitted,
+            Mismatch::TypedValueName { .. } => Code::SchemaTypedValueName,
+            Mismatch::TypedValueArity { .. } => Code::SchemaTypedValueArity,
+            Mismatch::TypedValueOutsideSelect { .. } => Code::SchemaTypedValueOutsideSelect,
+            Mismatch::NoSelectOption { .. } => Code::SchemaNoSelectOption,
+            Mismatch::UntypedSelectValue { .. } => Code::SchemaUntypedSelectValue,
+            Mismatch::EnumerationItem { .. } => Code::SchemaEnumerationItem,
+            Mismatch::NotEnumeration { .. }
+            | Mismatch::NotLogical { .. }
+            | Mismatch::NotAggregate { .. }
+            | Mismatch::NotReference { .. }
+            | Mismatch::NotInteger { .. }
+            | Mismatch::NotNumber { .. }
+            | Mismatch::NotString { .. }
+            | Mismatch::NotBinary { .. } => Code::SchemaWrongValueKind,
+            Mismatch::TooFewItems { .. } => Code::SchemaTooFewItems,
+            Mismatch::TooManyItems { .. } => Code::SchemaTooManyItems,
+            Mismatch::UnresolvedReference { .. } => Code::SchemaUnresolvedReference,
+            Mismatch::IncompatibleReference { .. } => Code::SchemaIncompatibleReference,
+            Mismatch::NotIntegerNumber => Code::SchemaIntegerHasFraction,
+            Mismatch::RealWithoutDecimalPoint => Code::SchemaRealWithoutDecimalPoint,
+            Mismatch::StringTooLong { .. } => Code::SchemaStringTooLong,
+            Mismatch::StringWrongFixedLength { .. } => Code::SchemaStringWrongLength,
+        }
+    }
+
+    /// Variant-specific `data` fields; see `docs/diagnostic-codes.md`.
+    fn add_data(&self, data: &mut Map<String, Value>) {
+        let (expected, found) = match self {
+            Mismatch::NotEnumeration { found } => ("enumeration", found),
+            Mismatch::NotLogical { found } => ("logical", found),
+            Mismatch::NotAggregate { kind, found } => (kind.as_str(), found),
+            Mismatch::NotReference { found, .. } => ("reference", found),
+            Mismatch::NotInteger { found } => ("integer", found),
+            Mismatch::NotNumber { found } => ("number", found),
+            Mismatch::NotString { found } => ("string", found),
+            Mismatch::NotBinary { found } => ("binary", found),
+            _ => return,
+        };
+        data.insert("expected".into(), json!(expected));
+        data.insert("found".into(), json!(found));
+    }
+
     /// Encoding slips that exporters commonly make are warnings; everything else is an error.
     fn severity(&self) -> DiagnosticSeverity {
         match self {
@@ -700,7 +781,7 @@ mod tests {
     use super::*;
     use crate::document::Document;
     use crate::schema::{IfcVersion, load_express};
-    use tower_lsp::lsp_types::{Position, Range};
+    use tower_lsp::lsp_types::{NumberOrString, Position, Range};
 
     /// Helper function to parse a document and return the result.
     fn parse_document(text: &str) -> Document {
@@ -1067,9 +1148,75 @@ mod tests {
         assert_eq!(
             diagnostics,
             [
-                "0:34-0:47 Some(Error) None ListValues: expected list aggregate but found typed value",
-                "1:32-1:45 Some(Error) None ListValues: expected list aggregate but found typed value",
-                "2:32-2:45 Some(Error) None ListValues: expected list aggregate but found typed value",
+                "0:34-0:47 Some(Error) schema/wrong-value-kind ListValues: expected list aggregate but found typed value",
+                "1:32-1:45 Some(Error) schema/wrong-value-kind ListValues: expected list aggregate but found typed value",
+                "2:32-2:45 Some(Error) schema/wrong-value-kind ListValues: expected list aggregate but found typed value",
+            ]
+        );
+    }
+
+    #[test]
+    fn diagnostics_carry_structured_data() {
+        let doc = parse_document(
+            "#2=IFCMISC(1,'r',2,.X.,3,.NOPE.,#2,('a','b'));
+#5=IFCMISC(1,2.0);
+#6=IFCWALLX();",
+        );
+        let data: Vec<_> = collect(&doc, &select_schema(), Some("IFC4"))
+            .into_iter()
+            .map(|diagnostic| {
+                let Some(NumberOrString::String(code)) = diagnostic.code else {
+                    panic!("every diagnostic has a code");
+                };
+                assert_eq!(diagnostic.source.as_deref(), Some("ifc"));
+                (
+                    code,
+                    diagnostic.data.expect("schema diagnostics carry data"),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            data,
+            [
+                (
+                    "schema/wrong-value-kind".to_string(),
+                    json!({"instance": 2, "entity": "IfcMisc", "attribute": "Ratio",
+                        "attributeIndex": 1, "expected": "number", "found": "string"}),
+                ),
+                (
+                    "schema/wrong-value-kind".to_string(),
+                    json!({"instance": 2, "entity": "IfcMisc", "attribute": "Name",
+                        "attributeIndex": 2, "expected": "string", "found": "number"}),
+                ),
+                (
+                    "schema/wrong-value-kind".to_string(),
+                    json!({"instance": 2, "entity": "IfcMisc", "attribute": "Flag",
+                        "attributeIndex": 3, "expected": "logical", "found": "enumeration"}),
+                ),
+                (
+                    "schema/wrong-value-kind".to_string(),
+                    json!({"instance": 2, "entity": "IfcMisc", "attribute": "Data",
+                        "attributeIndex": 4, "expected": "binary", "found": "number"}),
+                ),
+                (
+                    "schema/enumeration-item".to_string(),
+                    json!({"instance": 2, "entity": "IfcMisc", "attribute": "Kind",
+                        "attributeIndex": 5}),
+                ),
+                (
+                    "schema/incompatible-reference".to_string(),
+                    json!({"instance": 2, "entity": "IfcMisc", "attribute": "Parent",
+                        "attributeIndex": 6}),
+                ),
+                (
+                    "schema/attribute-count".to_string(),
+                    json!({"instance": 5, "entity": "IfcMisc", "expected": 8, "found": 2}),
+                ),
+                (
+                    "schema/unknown-entity".to_string(),
+                    json!({"instance": 6, "entity": "IFCWALLX", "schema": "IFC4"}),
+                ),
             ]
         );
     }
@@ -1081,13 +1228,16 @@ mod tests {
             .map(|diagnostic| {
                 let Range { start, end } = diagnostic.range;
                 format!(
-                    "{}:{}-{}:{} {:?} {:?} {}",
+                    "{}:{}-{}:{} {:?} {} {}",
                     start.line,
                     start.character,
                     end.line,
                     end.character,
                     diagnostic.severity,
-                    diagnostic.code,
+                    match &diagnostic.code {
+                        Some(NumberOrString::String(code)) => code.as_str(),
+                        _ => "-",
+                    },
                     diagnostic.message
                 )
             })
@@ -1173,20 +1323,20 @@ mod tests {
         assert_eq!(
             diagnostics,
             [
-                "1:15-1:35 Some(Error) None NominalValue: expected integer number",
-                "2:15-2:41 Some(Error) None NominalValue: value does not match any option of `IfcValue`",
-                "3:15-3:17 Some(Error) None NominalValue: value does not match any option of `IfcValue`",
-                "4:15-4:32 Some(Error) None NominalValue: typed value `IFCLABEL` should contain exactly one argument",
-                "5:15-5:28 Some(Error) None NominalValue: expected string but found number",
-                "6:15-6:24 Some(Error) None NominalValue: value does not match any option of `IfcValue`",
-                "7:15-7:20 Some(Error) None NominalValue: value does not match any option of `IfcValue`",
-                "8:17-8:20 Some(Error) None Wall: value does not match any option of `IfcWallSelect`",
-                "9:18-9:24 Some(Error) None Wall: value does not match any option of `IfcWallSelect`",
-                "10:18-10:31 Some(Error) None Wall: value does not match any option of `IfcWallSelect`",
-                "11:20-11:47 Some(Error) None ListValues: value does not match any option of `IfcValue`",
-                "12:20-12:33 Some(Error) None ListValues: expected list aggregate but found typed value",
-                "13:20-13:22 Some(Error) None ListValues: expected at least 1 items but found 0",
-                "14:16-14:35 Some(Error) None NominalValue: value does not match any option of `IfcValue`",
+                "1:15-1:35 Some(Error) schema/integer-has-fraction NominalValue: expected integer number",
+                "2:15-2:41 Some(Error) schema/no-select-option NominalValue: value does not match any option of `IfcValue`",
+                "3:15-3:17 Some(Error) schema/no-select-option NominalValue: value does not match any option of `IfcValue`",
+                "4:15-4:32 Some(Error) schema/typed-value-arity NominalValue: typed value `IFCLABEL` should contain exactly one argument",
+                "5:15-5:28 Some(Error) schema/wrong-value-kind NominalValue: expected string but found number",
+                "6:15-6:24 Some(Error) schema/no-select-option NominalValue: value does not match any option of `IfcValue`",
+                "7:15-7:20 Some(Error) schema/no-select-option NominalValue: value does not match any option of `IfcValue`",
+                "8:17-8:20 Some(Error) schema/no-select-option Wall: value does not match any option of `IfcWallSelect`",
+                "9:18-9:24 Some(Error) schema/no-select-option Wall: value does not match any option of `IfcWallSelect`",
+                "10:18-10:31 Some(Error) schema/no-select-option Wall: value does not match any option of `IfcWallSelect`",
+                "11:20-11:47 Some(Error) schema/no-select-option ListValues: value does not match any option of `IfcValue`",
+                "12:20-12:33 Some(Error) schema/wrong-value-kind ListValues: expected list aggregate but found typed value",
+                "13:20-13:22 Some(Error) schema/too-few-items ListValues: expected at least 1 items but found 0",
+                "14:16-14:35 Some(Error) schema/no-select-option NominalValue: value does not match any option of `IfcValue`",
             ]
         );
     }
@@ -1206,30 +1356,30 @@ mod tests {
         assert_eq!(
             diagnostics,
             [
-                "1:11-1:14 Some(Error) None Count: expected integer number",
-                "1:15-1:18 Some(Error) None Ratio: expected numeric value but found string",
-                "1:19-1:20 Some(Error) None Name: expected string but found number",
-                "1:21-1:24 Some(Error) None Flag: expected logical/boolean enumeration but found enumeration",
-                "1:25-1:26 Some(Error) None Data: expected binary literal but found number",
-                "1:27-1:33 Some(Error) None Kind: expected one of [\"MOVABLE\", \"USERDEFINED\"] but found `.NOPE.`",
-                "1:34-1:37 Some(Error) None Parent: reference `#99` does not resolve to a local entity",
-                "1:38-1:51 Some(Error) None Pair: expected at most 2 items but found 3",
-                "2:11-2:14 Some(Error) None Count: expected integer but found string",
-                "2:15-2:17 Some(Error) None Ratio: expected numeric value but found reference",
-                "2:18-2:36 Some(Error) None Name: expected typed value `IFCLABEL` but found `IFCIDENTIFIER`",
-                "2:37-2:40 Some(Error) None Flag: expected logical/boolean enumeration but found string",
-                "2:41-2:44 Some(Error) None Data: expected binary literal but found enumeration",
-                "2:45-2:48 Some(Error) None Kind: expected enumeration value but found string",
-                "2:49-2:51 Some(Error) None Parent: expected reference to `IFCROOT` but `#2` points to `IFCMISC`",
-                "2:52-2:55 Some(Error) None Pair: expected list aggregate but found string",
-                "3:11-3:12 Some(Error) None Count: attribute is required and does not allow `$`",
-                "3:13-3:14 Some(Error) None Ratio: `*` is not supported for this attribute",
-                "3:15-3:32 Some(Error) None Name: typed value `IFCLABEL` should contain exactly one argument",
-                "3:37-3:40 Some(Error) None Data: expected binary literal but found string",
-                "3:41-3:67 Some(Warning) None Kind: typed values are only allowed in SELECT attributes; drop the `IFCWALLTYPEENUM(...)` wrapper",
-                "3:71-3:73 Some(Error) None Pair: expected at least 1 items but found 0",
-                "4:10-4:17 Some(Error) None IfcMisc expects 8 attributes but found 2",
-                "5:3-5:11 Some(Error) None Unknown IFC entity `IFCWALLX` in selected schema `IFC4`",
+                "1:11-1:14 Some(Error) schema/integer-has-fraction Count: expected integer number",
+                "1:15-1:18 Some(Error) schema/wrong-value-kind Ratio: expected numeric value but found string",
+                "1:19-1:20 Some(Error) schema/wrong-value-kind Name: expected string but found number",
+                "1:21-1:24 Some(Error) schema/wrong-value-kind Flag: expected logical/boolean enumeration but found enumeration",
+                "1:25-1:26 Some(Error) schema/wrong-value-kind Data: expected binary literal but found number",
+                "1:27-1:33 Some(Error) schema/enumeration-item Kind: expected one of [\"MOVABLE\", \"USERDEFINED\"] but found `.NOPE.`",
+                "1:34-1:37 Some(Error) schema/unresolved-reference Parent: reference `#99` does not resolve to a local entity",
+                "1:38-1:51 Some(Error) schema/too-many-items Pair: expected at most 2 items but found 3",
+                "2:11-2:14 Some(Error) schema/wrong-value-kind Count: expected integer but found string",
+                "2:15-2:17 Some(Error) schema/wrong-value-kind Ratio: expected numeric value but found reference",
+                "2:18-2:36 Some(Error) schema/typed-value-name Name: expected typed value `IFCLABEL` but found `IFCIDENTIFIER`",
+                "2:37-2:40 Some(Error) schema/wrong-value-kind Flag: expected logical/boolean enumeration but found string",
+                "2:41-2:44 Some(Error) schema/wrong-value-kind Data: expected binary literal but found enumeration",
+                "2:45-2:48 Some(Error) schema/wrong-value-kind Kind: expected enumeration value but found string",
+                "2:49-2:51 Some(Error) schema/incompatible-reference Parent: expected reference to `IFCROOT` but `#2` points to `IFCMISC`",
+                "2:52-2:55 Some(Error) schema/wrong-value-kind Pair: expected list aggregate but found string",
+                "3:11-3:12 Some(Error) schema/required-null Count: attribute is required and does not allow `$`",
+                "3:13-3:14 Some(Error) schema/omitted-unsupported Ratio: `*` is not supported for this attribute",
+                "3:15-3:32 Some(Error) schema/typed-value-arity Name: typed value `IFCLABEL` should contain exactly one argument",
+                "3:37-3:40 Some(Error) schema/wrong-value-kind Data: expected binary literal but found string",
+                "3:41-3:67 Some(Warning) schema/typed-value-outside-select Kind: typed values are only allowed in SELECT attributes; drop the `IFCWALLTYPEENUM(...)` wrapper",
+                "3:71-3:73 Some(Error) schema/too-few-items Pair: expected at least 1 items but found 0",
+                "4:10-4:17 Some(Error) schema/attribute-count IfcMisc expects 8 attributes but found 2",
+                "5:3-5:11 Some(Error) schema/unknown-entity Unknown IFC entity `IFCWALLX` in selected schema `IFC4`",
             ]
         );
     }
@@ -1249,12 +1399,12 @@ mod tests {
         assert_eq!(
             diagnostics,
             [
-                "1:15-1:18 Some(Warning) None NominalValue: values of SELECT `IfcValue` must name their type, e.g. `IFCBOOLEAN(...)`",
-                "2:15-2:19 Some(Warning) None NominalValue: values of SELECT `IfcValue` must name their type, e.g. `IFCLABEL(...)`",
-                "3:15-3:17 Some(Warning) None NominalValue: values of SELECT `IfcValue` must name their type, e.g. `IFCCOUNTMEASURE(...)`",
-                "4:15-4:18 Some(Warning) None NominalValue: values of SELECT `IfcValue` must name their type, e.g. `IFCLENGTHMEASURE(...)`",
-                "4:19-4:28 Some(Warning) None Wall: values of SELECT `IfcWallSelect` must name their type, e.g. `IFCWALLTYPEENUM(...)`",
-                "5:19-5:42 Some(Error) None ListValues: value does not match any option of `IfcValue`",
+                "1:15-1:18 Some(Warning) schema/untyped-select-value NominalValue: values of SELECT `IfcValue` must name their type, e.g. `IFCBOOLEAN(...)`",
+                "2:15-2:19 Some(Warning) schema/untyped-select-value NominalValue: values of SELECT `IfcValue` must name their type, e.g. `IFCLABEL(...)`",
+                "3:15-3:17 Some(Warning) schema/untyped-select-value NominalValue: values of SELECT `IfcValue` must name their type, e.g. `IFCCOUNTMEASURE(...)`",
+                "4:15-4:18 Some(Warning) schema/untyped-select-value NominalValue: values of SELECT `IfcValue` must name their type, e.g. `IFCLENGTHMEASURE(...)`",
+                "4:19-4:28 Some(Warning) schema/untyped-select-value Wall: values of SELECT `IfcWallSelect` must name their type, e.g. `IFCWALLTYPEENUM(...)`",
+                "5:19-5:42 Some(Error) schema/no-select-option ListValues: value does not match any option of `IfcValue`",
             ]
         );
     }
@@ -1272,10 +1422,10 @@ mod tests {
         assert_eq!(
             diagnostics,
             [
-                "2:16-2:29 Some(Warning) None Name: typed values are only allowed in SELECT attributes; drop the `IFCLABEL(...)` wrapper",
-                "2:51-2:66 Some(Warning) None Pair: typed values are only allowed in SELECT attributes; drop the `IFCLABEL(...)` wrapper",
-                "3:16-3:28 Some(Error) None Name: expected string but found number",
-                "3:37-3:60 Some(Error) None Kind: expected one of [\"MOVABLE\", \"USERDEFINED\"] but found `.NOPE.`",
+                "2:16-2:29 Some(Warning) schema/typed-value-outside-select Name: typed values are only allowed in SELECT attributes; drop the `IFCLABEL(...)` wrapper",
+                "2:51-2:66 Some(Warning) schema/typed-value-outside-select Pair: typed values are only allowed in SELECT attributes; drop the `IFCLABEL(...)` wrapper",
+                "3:16-3:28 Some(Error) schema/wrong-value-kind Name: expected string but found number",
+                "3:37-3:60 Some(Error) schema/enumeration-item Kind: expected one of [\"MOVABLE\", \"USERDEFINED\"] but found `.NOPE.`",
             ]
         );
     }

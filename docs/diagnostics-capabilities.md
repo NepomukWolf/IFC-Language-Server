@@ -2,6 +2,8 @@
 
 This document summarizes what the current diagnostics provider in `ifc-language-server` can already validate for IFC STEP entity instances.
 
+Each diagnostic has a stable code; see [diagnostic-codes.md](diagnostic-codes.md) for the full list and the structured `data` clients can use.
+
 ## 1. Reference Diagnostics
 
 The diagnostics provider checks whether a reference points to an entity that is compatible with the expected schema type.

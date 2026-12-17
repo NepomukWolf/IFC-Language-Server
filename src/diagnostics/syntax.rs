@@ -1,8 +1,10 @@
 //! Syntax diagnostics for IFC STEP documents.
 
+use serde_json::{Map, json};
 use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range};
 
 use crate::diagnostics::DiagnosticSnapshot;
+use crate::diagnostics::code::{self, Code};
 use crate::step;
 
 #[tracing::instrument(skip_all)]
@@ -14,7 +16,8 @@ pub fn collect(snapshot: &DiagnosticSnapshot) -> Vec<Diagnostic> {
 
 #[derive(Clone, Copy)]
 enum Problem {
-    Invalid,
+    /// The parser's reason.
+    Invalid(&'static str),
     Missing(char),
     TooDeep,
     TooLarge,
@@ -112,7 +115,7 @@ fn parse_error_diagnostics(parsed: &step::Document, text: &str) -> Vec<Diagnosti
                 end += 1;
             }
             Located {
-                problem: Problem::Invalid,
+                problem: Problem::Invalid(error.message),
                 start,
                 end,
             }
@@ -144,22 +147,15 @@ fn parse_error_diagnostics(parsed: &step::Document, text: &str) -> Vec<Diagnosti
     let mut diagnostics: Vec<Diagnostic> = located
         .iter()
         .zip(positions.as_chunks::<2>().0)
-        .map(|(located, &[start, end])| Diagnostic {
-            range: Range::new(start, end),
-            severity: Some(DiagnosticSeverity::ERROR),
-            message: match located.problem {
-                Problem::Invalid => "Invalid IFC STEP syntax".to_string(),
-                Problem::Missing(token) => format!("Missing `{token}`"),
-                Problem::TooDeep => format!(
-                    "Values nested more than {} levels deep are not supported",
-                    step::MAX_NESTING
-                ),
-                Problem::TooLarge => step::DOCUMENT_TOO_LARGE.to_string(),
-                Problem::UnclosedString => "Unclosed string; expected `'`".to_string(),
-                Problem::UnclosedComment => "Unclosed comment; expected `*/`".to_string(),
-                Problem::MissingSectionEnd => "Missing `ENDSEC;`".to_string(),
-            },
-            ..Default::default()
+        .map(|(located, &[start, end])| {
+            let (code, message, data) = describe(located.problem);
+            code::diagnostic(
+                Range::new(start, end),
+                DiagnosticSeverity::ERROR,
+                code,
+                message,
+                data,
+            )
         })
         .collect();
     diagnostics.sort_by(|a, b| {
@@ -167,6 +163,50 @@ fn parse_error_diagnostics(parsed: &step::Document, text: &str) -> Vec<Diagnosti
     });
     diagnostics.dedup();
     diagnostics
+}
+
+fn describe(problem: Problem) -> (Code, String, Map<String, serde_json::Value>) {
+    let mut data = Map::new();
+    let (code, message) = match problem {
+        Problem::Invalid(reason) => {
+            let reason = match reason.strip_prefix("expected ") {
+                Some(token) if token.len() == 1 => format!("expected `{token}`"),
+                _ => reason.to_string(),
+            };
+            (
+                Code::SyntaxInvalid,
+                format!("Invalid IFC STEP syntax: {reason}"),
+            )
+        }
+        Problem::Missing(token) => {
+            data.insert("token".into(), json!(token.to_string()));
+            (Code::SyntaxMissingToken, format!("Missing `{token}`"))
+        }
+        Problem::TooDeep => {
+            data.insert("limit".into(), json!(step::MAX_NESTING));
+            (
+                Code::LimitTooDeep,
+                format!(
+                    "Values nested more than {} levels deep are not supported",
+                    step::MAX_NESTING
+                ),
+            )
+        }
+        Problem::TooLarge => {
+            data.insert("limit".into(), json!(u32::MAX));
+            (Code::LimitTooLarge, step::DOCUMENT_TOO_LARGE.to_string())
+        }
+        Problem::UnclosedString => (
+            Code::SyntaxUnclosedString,
+            "Unclosed string; expected `'`".to_string(),
+        ),
+        Problem::UnclosedComment => (
+            Code::SyntaxUnclosedComment,
+            "Unclosed comment; expected `*/`".to_string(),
+        ),
+        Problem::MissingSectionEnd => (Code::SyntaxMissingEndsec, "Missing `ENDSEC;`".to_string()),
+    };
+    (code, message, data)
 }
 
 /// The opening quote of the unbalanced string outside comments.
@@ -213,6 +253,19 @@ mod tests {
 
     use super::*;
     use crate::document::Document;
+
+    fn error(range: Range, code: Code, message: &str, data: serde_json::Value) -> Diagnostic {
+        let serde_json::Value::Object(data) = data else {
+            panic!("data is an object");
+        };
+        code::diagnostic(
+            range,
+            DiagnosticSeverity::ERROR,
+            code,
+            message.to_string(),
+            data,
+        )
+    }
 
     #[test]
     fn syntax_diagnostic_columns_are_utf16_code_units() {
@@ -327,12 +380,12 @@ mod tests {
             });
         assert_eq!(
             collect(&DiagnosticSnapshot::from_document(&document)),
-            [Diagnostic {
-                range: Range::default(),
-                severity: Some(DiagnosticSeverity::ERROR),
-                message: "Documents of 4294967295 bytes or more are not supported".to_string(),
-                ..Default::default()
-            }]
+            [error(
+                Range::default(),
+                Code::LimitTooLarge,
+                "Documents of 4294967295 bytes or more are not supported",
+                json!({"limit": 4294967295_u32}),
+            )]
         );
     }
 
@@ -354,12 +407,12 @@ mod tests {
         let doc = parse_document("DATA;\n#1=IFCCARTESIANPOINT((1.0,2x,3.0));\nENDSEC;\n");
         assert_eq!(
             collect(&DiagnosticSnapshot::from_document(&doc)),
-            vec![Diagnostic {
-                range: Range::new(Position::new(1, 27), Position::new(1, 28)),
-                severity: Some(DiagnosticSeverity::ERROR),
-                message: "Invalid IFC STEP syntax".to_string(),
-                ..Default::default()
-            }]
+            vec![error(
+                Range::new(Position::new(1, 27), Position::new(1, 28)),
+                Code::SyntaxInvalid,
+                "Invalid IFC STEP syntax: unexpected value",
+                json!({}),
+            )]
         );
     }
 
@@ -370,12 +423,12 @@ mod tests {
         );
         assert_eq!(
             collect(&DiagnosticSnapshot::from_document(&doc)),
-            vec![Diagnostic {
-                range: Range::new(Position::new(5, 0), Position::new(5, 4)),
-                severity: Some(DiagnosticSeverity::ERROR),
-                message: "Missing `ENDSEC;`".to_string(),
-                ..Default::default()
-            }]
+            vec![error(
+                Range::new(Position::new(5, 0), Position::new(5, 4)),
+                Code::SyntaxMissingEndsec,
+                "Missing `ENDSEC;`",
+                json!({}),
+            )]
         );
     }
 
@@ -384,12 +437,12 @@ mod tests {
         let doc = parse_document("DATA;\n#1=IFCCARTESIANPOINT((1.0,2x /* ; ) */,3.0));\nENDSEC;\n");
         assert_eq!(
             collect(&DiagnosticSnapshot::from_document(&doc)),
-            vec![Diagnostic {
-                range: Range::new(Position::new(1, 27), Position::new(1, 28)),
-                severity: Some(DiagnosticSeverity::ERROR),
-                message: "Invalid IFC STEP syntax".to_string(),
-                ..Default::default()
-            }]
+            vec![error(
+                Range::new(Position::new(1, 27), Position::new(1, 28)),
+                Code::SyntaxInvalid,
+                "Invalid IFC STEP syntax: unexpected value",
+                json!({}),
+            )]
         );
     }
 
@@ -406,12 +459,12 @@ mod tests {
         let start = "#1=IFCWALL(".len() as u32 + depth as u32 - 1;
         assert_eq!(
             diagnostics,
-            vec![Diagnostic {
-                range: Range::new(Position::new(1, start), Position::new(1, start + 1)),
-                severity: Some(DiagnosticSeverity::ERROR),
-                message: "Values nested more than 256 levels deep are not supported".to_string(),
-                ..Default::default()
-            }]
+            vec![error(
+                Range::new(Position::new(1, start), Position::new(1, start + 1)),
+                Code::LimitTooDeep,
+                "Values nested more than 256 levels deep are not supported",
+                json!({"limit": 256}),
+            )]
         );
     }
 
@@ -425,8 +478,15 @@ mod tests {
             .find(|diagnostic| diagnostic.message == "Missing `;`")
             .expect("missing semicolon should be reported");
 
-        assert_eq!(diagnostic.range.start, Position::new(0, 17));
-        assert_eq!(diagnostic.range.end, Position::new(0, 17));
+        assert_eq!(
+            diagnostic,
+            &error(
+                Range::new(Position::new(0, 17), Position::new(0, 17)),
+                Code::SyntaxMissingToken,
+                "Missing `;`",
+                json!({"token": ";"}),
+            )
+        );
     }
 
     #[test]
@@ -441,7 +501,7 @@ mod tests {
             diagnostics,
             [(
                 Range::new(Position::new(1, 12), Position::new(1, 13)),
-                "Invalid IFC STEP syntax".to_string()
+                "Invalid IFC STEP syntax: expected `;`".to_string()
             )]
         );
     }
@@ -521,12 +581,12 @@ mod tests {
             let at = Position::new(line, character);
             assert_eq!(
                 collect(&DiagnosticSnapshot::from_document(&parse_document(text))),
-                [Diagnostic {
-                    range: Range::new(at, at),
-                    severity: Some(DiagnosticSeverity::ERROR),
-                    message: "Missing `ENDSEC;`".to_string(),
-                    ..Default::default()
-                }],
+                [error(
+                    Range::new(at, at),
+                    Code::SyntaxMissingEndsec,
+                    "Missing `ENDSEC;`",
+                    json!({}),
+                )],
                 "{text:?}"
             );
         }
@@ -572,7 +632,7 @@ mod tests {
             diagnostics,
             [(
                 Range::new(Position::new(1, 14), Position::new(1, 15)),
-                "Invalid IFC STEP syntax".to_string()
+                "Invalid IFC STEP syntax: unexpected token".to_string()
             )]
         );
     }
@@ -590,7 +650,7 @@ mod tests {
             diagnostics,
             [(
                 Range::new(Position::new(1, 23), Position::new(1, 30)),
-                "Invalid IFC STEP syntax".to_string()
+                "Invalid IFC STEP syntax: expected `(`".to_string()
             )]
         );
     }
@@ -694,7 +754,10 @@ mod tests {
             [
                 ((2, 23, 2, 23), "Missing `;`".to_string()),
                 ((4, 36, 4, 36), "Missing `)`".to_string()),
-                ((6, 16, 6, 18), "Invalid IFC STEP syntax".to_string()),
+                (
+                    (6, 16, 6, 18),
+                    "Invalid IFC STEP syntax: unexpected value".to_string()
+                ),
             ]
         );
     }

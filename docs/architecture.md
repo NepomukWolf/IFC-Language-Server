@@ -291,6 +291,10 @@ Semantic tokens do not use the statement index or schema docs. The server advert
 `src/diagnostics/datatype.rs` validates transiently extracted entity instances against runtime
 schema documentation. Diagnostics require a matching statement index and source-text revision.
 
+`src/diagnostics/code.rs` holds the stable diagnostic codes (`Code`) and `code::diagnostic`, the
+single constructor that fills `source`, `code`, `codeDescription` and `data`. The codes are
+documented in `docs/diagnostic-codes.md`; a test checks that every code has a section there.
+
 `src/diagnostics/scheduler.rs` owns the bounded background queue. Repeated edits replace pending
 work for the same URI, while monotonically increasing generations prevent results from older edits
 or closed documents from being published.

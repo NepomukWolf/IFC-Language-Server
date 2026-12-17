@@ -10,6 +10,7 @@ use crate::document::Document;
 use crate::schema::SchemaDoc;
 use crate::step;
 
+pub mod code;
 pub mod datatype;
 pub mod incremental;
 pub mod scheduler;
@@ -114,7 +115,7 @@ mod tests {
                         tower_lsp::lsp_types::Position::new(2, 11),
                         tower_lsp::lsp_types::Position::new(2, 14),
                     ),
-                    "Invalid IFC STEP syntax",
+                    "Invalid IFC STEP syntax: expected `(`",
                 ),
             ]
         );
